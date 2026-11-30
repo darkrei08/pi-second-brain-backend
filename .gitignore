@@ -4,3 +4,6 @@ shell-stack.env
 npm-debug.log*
 graphify-out/.graphify_*
 graphify-out/manifest.json
+.codegraph/
+graphify-out/*
+!graphify-out/graph.json
