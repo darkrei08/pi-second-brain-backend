@@ -75,7 +75,10 @@ createSyncEngine({
   maxSegmentChars = 1200,
   massLossThreshold = 0.2,
   crossRootHashDedup = true,
-  pageSize = 1000
+  pageSize = 1000,
+  reconcileIntervalMs,       // frequent sweep cadence (see Scheduler)
+  fullReconcileIntervalMs,   // daily full-reconcile cadence
+  onSchedulerError           // optional (error) => void
 });
 createPaperlessClient({
   baseUrl,                 // e.g. http://localhost:18081
@@ -86,7 +89,27 @@ createPaperlessClient({
 ```
 
 The token comes from config/env by name and is never logged (errors carry
-only the HTTP status). Dedicated Paperless user per spec §5: global View
+only the HTTP status).
+
+## Scheduler
+
+`engine.startScheduler()` / `engine.stopScheduler()` run the authoritative
+`reconcile()` on two `setInterval` timers (both `unref()`'d, so they never
+keep the host process alive): a frequent sweep (default hourly) and a daily
+full reconcile (default 24 h). Cadences are configurable per-engine
+(`reconcileIntervalMs`, `fullReconcileIntervalMs`) or by env
+(`PAPERLESS_CONNECTOR_RECONCILE_INTERVAL_MS`,
+`PAPERLESS_CONNECTOR_FULL_RECONCILE_INTERVAL_MS`, milliseconds; invalid
+values fail engine creation). Both ticks run the same full-diff
+`reconcile()` - the `modified__gte` incremental sweep is still not a
+separate mode. Ticks never overlap: a tick arriving while a pass is in
+flight is skipped and counted in `engine.schedulerStats` (also: errors,
+last tick times, running flag). Tick errors are recorded in
+`schedulerStats.lastError` and reported to `onSchedulerError`, never
+thrown into the timer loop. Start/stop are idempotent and restartable.
+Live evidence (playbook #94): deployed-cadence operation on a host is
+still an operator decision; in-engine wiring + lifecycle are unit-tested
+(`test/connectors/paperless-scheduler.test.js`). Dedicated Paperless user per spec §5: global View
 Documents only, no Add/Edit/Delete/Workflows/Admin, not superuser (minimal
 permission set still NOT VERIFIED live).
 
@@ -160,8 +183,10 @@ connector `deleted`; `access_revoked` needs the side-table state because
   PDF/A (only a text fixture was ingested).
 - Minimal Paperless permission set for the dedicated connector user
   (discovery used a superuser token).
-- Rate limits, clock-skew bounds, hourly/daily cadence wiring, and any
-  Postgres persistence (in-memory only by design above).
+- Rate limits, clock-skew bounds, and any Postgres persistence
+  (in-memory only by design above). Hourly/daily cadence wiring is
+  implemented in-engine (see Scheduler); deployed host/cadence choice
+  remains an operator decision.
 - The `modified__gte` fast-path sweep as a separate mode: `reconcile()`
   always does the full diff (authoritative); the client accepts
   `modifiedGte` for a future incremental sweep.

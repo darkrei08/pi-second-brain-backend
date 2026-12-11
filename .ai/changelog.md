@@ -19,3 +19,22 @@ hard-delete, tuple key removed so equal-tuple reappearance re-ingests).
 Postgres adapter intentionally not built yet (interface only, mapping in
 connector README); live webhook payload NOT RUN (workflow created, no
 delivery observed). Full suite: 157 pass / 33 skipped / 0 fail.
+
+## 2026-12-11 — Connector reconcile scheduler (playbook #94, live follow-up)
+
+Added in-engine scheduler lifecycle to `sync-engine.js`: `startScheduler()`/
+`stopScheduler()` run `reconcile()` on two unref'd `setInterval` timers -
+frequent sweep (default hourly) and daily full reconcile (default 24 h).
+Cadences configurable via options or `PAPERLESS_CONNECTOR_RECONCILE_INTERVAL_MS`
+/ `PAPERLESS_CONNECTOR_FULL_RECONCILE_INTERVAL_MS` env (invalid values fail
+creation). Ticks never overlap an in-flight pass (skipped + counted in
+`schedulerStats`); tick errors are recorded/reported via `onSchedulerError`,
+never thrown into the loop. Gotcha: BOTH cadences run the same authoritative
+full-diff `reconcile()`; the `modified__gte` incremental sweep is still NOT a
+separate mode. Why: residual of playbook #94 - deployed cadence was proposed
+only. Live follow-up in the playbook repo proved webhook delivery on a
+disposable Paperless v3.5.1 stack (root causes: `use_params` default ignores
+body, missing host-gateway extra_hosts, loopback-only listener bind,
+`as_json:true` JSON-string payload). Postgres adapter still NOT VERIFIED
+(in-memory Map store unchanged). Tests: +6 scheduler lifecycle tests;
+connector suite 23/23, full suite 164 pass / 33 skipped / 0 fail.

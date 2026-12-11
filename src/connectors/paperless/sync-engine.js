@@ -135,6 +135,25 @@ export function createWebhookHttpHandler(engine, { maxBodyBytes = 1024 * 1024 } 
   };
 }
 
+const HOURLY_RECONCILE_MS = 60 * 60 * 1000;
+const DAILY_RECONCILE_MS = 24 * HOURLY_RECONCILE_MS;
+
+function resolveIntervalMs(value, envName, fallback, label) {
+  if (value !== undefined) {
+    if (!(typeof value === 'number' && Number.isFinite(value) && value > 0)) {
+      throw new TypeError(`${label} must be a positive number of milliseconds`);
+    }
+    return value;
+  }
+  const fromEnv = process.env[envName];
+  if (fromEnv === undefined || fromEnv === '') return fallback;
+  const parsed = Number(fromEnv);
+  if (!(Number.isFinite(parsed) && parsed > 0)) {
+    throw new TypeError(`${envName} must be a positive number of milliseconds`);
+  }
+  return parsed;
+}
+
 export function createSyncEngine({
   client,
   store = createConnectorStore(),
@@ -146,7 +165,10 @@ export function createSyncEngine({
   maxSegmentChars = 1200,
   massLossThreshold = 0.2,
   crossRootHashDedup = true,
-  pageSize = 1000
+  pageSize = 1000,
+  reconcileIntervalMs,
+  fullReconcileIntervalMs,
+  onSchedulerError
 } = {}) {
   if (!client || typeof client.listDocuments !== 'function' || typeof client.getDocument !== 'function') {
     throw new TypeError('client must provide listDocuments() and getDocument()');
@@ -159,6 +181,13 @@ export function createSyncEngine({
   }
   const instComp = instanceComponent(instance);
   const stats = { embeddingCalls: 0, commits: 0 };
+  const sweepIntervalMs = resolveIntervalMs(
+    reconcileIntervalMs, 'PAPERLESS_CONNECTOR_RECONCILE_INTERVAL_MS', HOURLY_RECONCILE_MS, 'reconcileIntervalMs');
+  const dailyIntervalMs = resolveIntervalMs(
+    fullReconcileIntervalMs, 'PAPERLESS_CONNECTOR_FULL_RECONCILE_INTERVAL_MS', DAILY_RECONCILE_MS, 'fullReconcileIntervalMs');
+  if (onSchedulerError !== undefined && typeof onSchedulerError !== 'function') {
+    throw new TypeError('onSchedulerError must be a function');
+  }
 
   async function embedTexts(texts) {
     stats.embeddingCalls += 1;
@@ -593,8 +622,73 @@ export function createSyncEngine({
     return { action: res.committed ? 'ingested' : 'noop', classification: 'content-update', doc_id: docId };
   }
 
+  // Connector lifecycle scheduler (spec section 4): a frequent reconcile
+  // sweep plus a daily full reconcile. Both ticks run the same
+  // authoritative full-diff reconcile() (the modified__gte incremental
+  // sweep is still NOT a separate mode; see README). Ticks never overlap:
+  // a tick arriving while a pass is in flight is skipped and counted.
+  // Timers are unref'd so a started scheduler never keeps the host
+  // process alive on its own. Errors are recorded, never thrown into
+  // the timer loop.
+  const schedulerStats = {
+    running: false, sweepIntervalMs, dailyIntervalMs,
+    sweepTicks: 0, fullTicks: 0, skippedTicks: 0, reconcileStarts: 0,
+    errors: 0, lastError: null, lastSweepAt: null, lastFullAt: null
+  };
+  let sweepTimer = null;
+  let dailyTimer = null;
+  let reconcileInFlight = false;
+
+  async function schedulerTick(kind) {
+    if (kind === 'sweep') schedulerStats.sweepTicks += 1;
+    else schedulerStats.fullTicks += 1;
+    if (reconcileInFlight) {
+      schedulerStats.skippedTicks += 1;
+      return;
+    }
+    reconcileInFlight = true;
+    schedulerStats.reconcileStarts += 1;
+    try {
+      await reconcile();
+      const at = new Date().toISOString();
+      if (kind === 'sweep') schedulerStats.lastSweepAt = at;
+      else schedulerStats.lastFullAt = at;
+    } catch (error) {
+      schedulerStats.errors += 1;
+      schedulerStats.lastError = String(error?.message ?? error);
+      if (onSchedulerError) {
+        try { onSchedulerError(error); } catch { /* error callback must not break the loop */ }
+      }
+    } finally {
+      reconcileInFlight = false;
+    }
+  }
+
+  function startScheduler() {
+    if (schedulerStats.running) return false;
+    sweepTimer = setInterval(() => { void schedulerTick('sweep'); }, sweepIntervalMs);
+    dailyTimer = setInterval(() => { void schedulerTick('full'); }, dailyIntervalMs);
+    sweepTimer.unref?.();
+    dailyTimer.unref?.();
+    schedulerStats.running = true;
+    return true;
+  }
+
+  function stopScheduler() {
+    if (!schedulerStats.running) return false;
+    clearInterval(sweepTimer);
+    clearInterval(dailyTimer);
+    sweepTimer = null;
+    dailyTimer = null;
+    schedulerStats.running = false;
+    return true;
+  }
+
   return {
     reconcile,
+    startScheduler,
+    stopScheduler,
+    schedulerStats,
     handleWebhook,
     confirmPendingFences,
     queryDocuments: (boundary, predicate) => storeQueryDocuments(store, boundary, predicate),
