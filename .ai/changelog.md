@@ -7,6 +7,28 @@
 <!-- ## YYYY-MM-DD — <title>
      What changed, why, and any gotcha a future contributor must know. -->
 
+## 2026-12-11 — Postgres connector store adapter (playbook #94)
+
+Added `src/connectors/paperless/postgres-connector-store.js`: opt-in
+Postgres-backed store behind `CONNECTOR_STORE=postgres` + `DATABASE_URL`
+(`createConnectorStoreFromEnv`); unset/`memory` still returns the Map
+store unchanged, so the production path is untouched. `pg` was already a
+declared dependency (`^8.23.1`); it is loaded by dynamic import at
+`init()` with a clear error if missing. Same method names and sync call
+shape as the Map store: an in-memory cache (delegated to the Map store)
+loaded at `init()`, write-behind upserts to self-created
+`connector_documents`/`connector_aliases`/`connector_quarantine`/
+`connector_cursor` tables, `flush()` full-syncs (capturing in-place
+engine mutations), `close()` flushes. Gotchas: reads are cache reads
+(second writer not seen until re-`init()`); the sync engine does not call
+`flush()` itself. Tests: 9 fake-pool unit tests (CRUD equivalence vs
+Map, round-trip, env factory) + live `postgres:16` integration test
+(skipped without `TEST_DATABASE_URL`/`DATABASE_URL`); full suite 173
+pass / 34 skipped / 0 fail. Live archive_checksum (disposable Paperless
+v3.5.1, OCR'd PNG): DB value == archive-file sha256 == connector
+offline/engine tuple value (PASS); API v10 exposes no `archive_checksum`
+(recorded separately in the playbook evidence).
+
 ## 2026-12-11 — Paperless Tier T connector (WF-09, playbook #94)
 
 Added `src/connectors/paperless/` (client, sync engine, in-memory store,
