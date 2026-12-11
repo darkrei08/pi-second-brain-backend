@@ -216,7 +216,7 @@ export function createSyncEngine({
       version_id: eff.version_id,
       checksum: eff.checksum,
       archive_checksum: eff.archive_checksum,
-      text_sha256: text && text.trim() ? textHash : textHash
+      text_sha256: textHash
     };
     const key = tupleKeyOf(tuple);
     if (rec.committed_tuple_keys.includes(key)) return { committed: false, reason: 'duplicate-tuple' };
