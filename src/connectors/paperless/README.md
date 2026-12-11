@@ -154,37 +154,58 @@ with `docker compose down -v` afterwards; no leftover containers.
 
 ## Postgres mapping
 
-Status: **interface + in-memory only; no Postgres adapter, no migration.**
-The existing schema (`docker/postgres/init/*.sql`: `documents` with
-`document_id` restricted to `urn:document:` and
-`retention_state IN (active,tombstone,purged)`, `segments`,
-`segment_embeddings`) cannot hold connector state without a migration:
-natural keys/URNS, aliases, multiple versions with superseded segments,
-`access_revoked`, permission-snapshot hashes, revision tuples, cursor and
-the restore vault have no columns. A future adapter would need (sketch,
-not applied): a `paperless_documents` side table keyed by `natural_key`
-with `backend_urn`, boundary, instance, root/version ids, checksums,
-`text_sha256`, `perm_hash`, state (`active|access_revoked|deleted|alias`),
-`pending_operator_confirmation`, `hard_delete_confirmed`; the active
-version mapped onto `documents`/`segments`/`segment_embeddings` through
-the existing `createStorage` (owner = `paperless-<instance>`,
-`document_id` = the mapped `urn:document:` id used for segmentation);
-superseded/vault rows retained in the side table or an archive table;
-cursor in a small `connector_state` table. Retention `tombstone` maps to
-connector `deleted`; `access_revoked` needs the side-table state because
-`documents.retention_state` has no such value.
+Status (2026-12-11, #94): **Postgres adapter implemented, opt-in only;
+default remains the in-memory Map store.**
+`postgres-connector-store.js` (`createPostgresConnectorStore`,
+`createConnectorStoreFromEnv`) exposes the same method names and
+synchronous call shape as the Map store: `await store.init()` loads the
+cache from four self-created tables (`connector_documents` keyed by
+`natural_key` with the full record as JSONB, `connector_aliases`,
+`connector_quarantine`, `connector_cursor`), mutating calls enqueue
+upserts and schedule a flush, and `await store.flush()` /
+`await store.close()` persist (flush also full-syncs the cache, capturing
+in-place mutations the engine makes through returned references). The
+`pg` driver (declared dependency `^8.23.1`) is loaded by dynamic import
+at `init()`; if it is missing, `init()` fails with a clear error.
+Selection is by env flag only:
+
+```js
+import { createConnectorStoreFromEnv } from './postgres-connector-store.js';
+const store = createConnectorStoreFromEnv(process.env); // CONNECTOR_STORE=postgres + DATABASE_URL
+await store.init?.(); // no-op for the Map store
+```
+
+Unset/`memory`/`map` returns the Map store unchanged (no production
+behaviour change); `postgres` without `DATABASE_URL` (and no injected
+pool) throws immediately; unknown values throw. Limitations, honestly:
+reads are cache reads (another process writing the same tables is not
+seen until a fresh `init()`), and the sync engine does not call
+`flush()` itself - callers using the Postgres store with the engine must
+flush on shutdown/periodically. The pre-existing product schema
+(`documents`/`segments`/`segment_embeddings` via `createStorage`) is
+untouched; connector state lives in the side tables above. Covered by
+`test/connectors/postgres-connector-store.test.js` (fake-pool CRUD
+equivalence vs the Map store, 9 tests) and
+`test/integration/postgres-connector-store.test.js` (live database,
+skipped when no `TEST_DATABASE_URL`/`DATABASE_URL`).
 
 ## NOT RUN
 
 - Webhook wire payload on delivery: NOT RUN / not received (see above;
   workflow creation shape IS verified). The async workflow failure mode
   was not diagnosed.
-- `archive_checksum` on version entries for documents with an archive
-  PDF/A (only a text fixture was ingested).
+- `archive_checksum` via API v10: NOT EXPOSED live (2026-12-11,
+  disposable v3.5.1 stack, OCR'd PNG): detail/list carry no
+  `archive_checksum` on root or version entries, so the live tuple
+  component stays `null`. DB-level equivalence IS verified: Paperless
+  DB `archive_checksum` equals the sha256 of the archive file in the
+  container, and the connector offline/engine tuple path carries that
+  same value (`resolveEffectiveVersion` + `tupleKeyOf`). Playbook
+  evidence: `benchmarks/connector-live-evidence-94.md` section 9.
 - Minimal Paperless permission set for the dedicated connector user
   (discovery used a superuser token).
-- Rate limits, clock-skew bounds, and any Postgres persistence
-  (in-memory only by design above). Hourly/daily cadence wiring is
+- Rate limits and clock-skew bounds. Postgres persistence is opt-in
+  (see Postgres mapping above; Map remains the default). Hourly/daily cadence wiring is
   implemented in-engine (see Scheduler); deployed host/cadence choice
   remains an operator decision.
 - The `modified__gte` fast-path sweep as a separate mode: `reconcile()`
