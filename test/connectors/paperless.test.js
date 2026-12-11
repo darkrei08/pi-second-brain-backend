@@ -512,6 +512,72 @@ test('9. boundary isolation, including cross-boundary dedup never happening', as
   );
 });
 
+test('9b. embedding-boundary retrieval (predicate-only queryDocuments; no connector vector search): identical vectors never cross personal/institutional boundary', async () => {
+  // LIMITATION: the connector query surface is predicate-only
+  // (queryDocuments(boundary, predicate) in connector-store.js); there is
+  // no vector-similarity search in the connector store/engine. So this
+  // test asserts (a) the strongest existing retrieval surface, filtered
+  // by boundary, and (b) the boundary filter over embedding rows directly
+  // via store inspection, under the worst case that a vector search would
+  // face: identical text -> identical vector (cosine 1.0) across boundaries.
+  const TEXT = 'identical embedding boundary needleword body';
+  const fake = new FakePaperless();
+  fake.addDoc({ id: 1, content: TEXT, tags: ['boundary:personal'] });
+  fake.addDoc({ id: 2, content: TEXT, tags: ['boundary:institutional'] });
+  // Constant-vector embedder: every input gets [1,0,0], so cross-boundary
+  // neighbours (and the query embedding, if one existed) are cosine 1.0.
+  const constantEmbedder = async ({ inputs }) => inputs.map(() => [1, 0, 0]);
+  const { engine, store } = makeEngine(fake, { embedder: constantEmbedder });
+
+  const r = await engine.reconcile();
+  const personalKey = nk(1, 'personal');
+  const institutionalKey = nk(2, 'institutional');
+  assert.equal(r.classifications[personalKey], 'create');
+  assert.equal(r.classifications[institutionalKey], 'create');
+  // Same bytes under two boundaries: two real documents, never alias-deduped.
+  assert.ok(store.getDocument(personalKey));
+  assert.ok(store.getDocument(institutionalKey));
+  assert.equal(store.getDocument(personalKey).boundary_class, 'personal');
+  assert.equal(store.getDocument(institutionalKey).boundary_class, 'institutional');
+  assert.equal(store.getAlias(personalKey), null);
+  assert.equal(store.getAlias(institutionalKey), null);
+  assert.deepEqual(store.listAliases(), []);
+
+  // Embedding rows by direct store inspection: identical vectors, disjoint rows.
+  const cosine = (a, b) => a.reduce((s, v, i) => s + v * b[i], 0) /
+    (Math.hypot(...a) * Math.hypot(...b));
+  const personalEmbs = store.getDocument(personalKey).versions[store.getDocument(personalKey).current_version_key].embeddings;
+  const institutionalEmbs = store.getDocument(institutionalKey).versions[store.getDocument(institutionalKey).current_version_key].embeddings;
+  assert.ok(personalEmbs.length > 0);
+  assert.equal(institutionalEmbs.length, personalEmbs.length);
+  assert.deepEqual(personalEmbs.map((e) => e.vector), institutionalEmbs.map((e) => e.vector));
+  assert.equal(cosine(personalEmbs[0].vector, institutionalEmbs[0].vector), 1.0);
+  const personalSegs = new Set(personalEmbs.map((e) => e.segment_id));
+  const institutionalSegs = new Set(institutionalEmbs.map((e) => e.segment_id));
+  assert.deepEqual([...personalSegs].filter((id) => institutionalSegs.has(id)), []);
+  assert.deepEqual(segIds(store, personalKey).filter((id) => institutionalSegs.has(id)), []);
+
+  // Retrieval: personal query returns only personal segments, and vice versa.
+  const personalHits = engine.queryDocuments('personal', 'needleword');
+  assert.ok(personalHits.length > 0);
+  assert.equal(personalHits.length, personalSegs.size);
+  assert.equal(personalHits.every((s) => s.boundary_class === 'personal'), true);
+  assert.equal(personalHits.every((s) => s.natural_key === personalKey && s.root_id === 1), true);
+  assert.equal(personalHits.every((s) => personalSegs.has(s.id)), true);
+  assert.equal(personalHits.some((s) => institutionalSegs.has(s.id)), false);
+
+  const institutionalHits = engine.queryDocuments('institutional', 'needleword');
+  assert.ok(institutionalHits.length > 0);
+  assert.equal(institutionalHits.length, institutionalSegs.size);
+  assert.equal(institutionalHits.every((s) => s.boundary_class === 'institutional'), true);
+  assert.equal(institutionalHits.every((s) => s.natural_key === institutionalKey && s.root_id === 2), true);
+  assert.equal(institutionalHits.every((s) => institutionalSegs.has(s.id)), true);
+  assert.equal(institutionalHits.some((s) => personalSegs.has(s.id)), false);
+
+  // No leak to an unassigned boundary either.
+  assert.equal(engine.queryDocuments('tenant-a', 'needleword').length, 0);
+});
+
 test('client: headers, version resolution, credential error type, trash candidate fallback', async () => {
   const seen = [];
   const fetchStub = async (url, init) => {
