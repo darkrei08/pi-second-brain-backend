@@ -2,6 +2,12 @@
 
 The standalone HTTP gateway and PostgreSQL/pgvector storage layer for Pi Second Brain. It owns ingestion, retrieval, citations, migrations, and grounded answers.
 
+## Architecture
+
+![Diagram of the second-brain gateway: HTTP callers reach the gateway, which authenticates the bearer token before routing, then serves retrieval, citation, ingestion and answer routes backed by a PostgreSQL/pgvector store, with an optional embedding provider and a chat provider.](docs/archify/second-brain-backend.svg)
+
+The gateway is one Node process that authenticates every data route before routing and keeps every read owner-scoped. Retrieval is lexical by default and hybrid when an embedder plus a registered embedding model are configured; answers are built only from the retrieved evidence, and each citation is re-checked against the stored text hashes before it is returned.
+
 ## Quick start
 
 Requirements: Node.js 22+ and PostgreSQL with the `vector` extension (the CI service uses `pgvector/pgvector:pg17`).
